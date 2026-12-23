@@ -79,17 +79,21 @@ struct OfflineEmbeddingExtractor {
     private let weightFrameCount: Int
     private let modelBatchLimit: Int
     private let embeddingOutputName: String
+    /// Run zero-input FBANK and embedding predictions before extraction.
+    private let warmUp: Bool
 
     init(
         fbankModel: MLModel,
         embeddingModel: MLModel,
         pldaTransform: PLDATransform?,
-        config: OfflineDiarizerConfig
+        config: OfflineDiarizerConfig,
+        warmUp: Bool = true
     ) {
         self.fbankModel = fbankModel
         self.embeddingModel = embeddingModel
         self.pldaTransform = pldaTransform
         self.config = config
+        self.warmUp = warmUp
 
         // Resolve FBANK input metadata
         let fbankDescription = fbankModel.modelDescription
@@ -636,7 +640,7 @@ struct OfflineEmbeddingExtractor {
                 }
 
                 let cleanSum = VDSPOperations.sum(cleanMask)
-                let minActiveRatio: Float = 0.2
+                let minActiveRatio = config.embeddingMinActiveRatio
                 if cleanSum < Float(frameCount) * minActiveRatio {
                     maskPreparationDuration += maskStart.duration(to: clock.now)
                     emptyMaskCount += 1
@@ -762,10 +766,12 @@ struct OfflineEmbeddingExtractor {
             batchInfos.removeAll(keepingCapacity: true)
         }
 
-        do {
-            try performEmbeddingWarmup()
-        } catch {
-            logger.debug("Embedding warmup skipped due to error: \(error.localizedDescription)")
+        if warmUp {
+            do {
+                try performEmbeddingWarmup()
+            } catch {
+                logger.debug("Embedding warmup skipped due to error: \(error.localizedDescription)")
+            }
         }
 
         for try await chunk in segmentationStream {

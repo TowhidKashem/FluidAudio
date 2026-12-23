@@ -347,7 +347,9 @@ public actor PocketTtsSession {
                 )
 
             // EOS detection
-            if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil {
+            if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
+                && step >= PocketTtsConstants.minFramesBeforeEos
+            {
                 eosStep = step
                 Self.logger.info("Session chunk \(chunkIndex) EOS at step \(step)")
             }
@@ -533,7 +535,9 @@ public actor PocketTtsSession {
                 sequence: sequence, noise: noise)
 
             // EOS detection
-            if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil {
+            if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
+                && step >= PocketTtsConstants.minFramesBeforeEos
+            {
                 eosStep = step
                 Self.logger.info("Session chunk \(chunkIndex) (state) EOS at step \(step)")
             }

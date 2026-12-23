@@ -3,6 +3,8 @@ import Foundation
 struct ChunkProcessor {
     let sampleSource: AudioSampleSource
     let totalSamples: Int
+    /// The caller's recording-scoped window cache (`BatchWindowReuseContext`), if any.
+    let reuse: BatchWindowReuseCache?
 
     private let logger = AppLogger(category: "ChunkProcessor")
     typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
@@ -118,8 +120,9 @@ struct ChunkProcessor {
         speechEndSamples: Int
     ) -> Int {
         let frameSamples = ASRConstants.samplesPerEncoderFrame
-        let defaultVisible = max(frameSamples, chunkSamples - defaultWarmupSamples)
-        let isLastChunk = chunkStart + defaultVisible >= totalSamples
+        let isLastChunk = isFinalWindow(
+            chunkStart: chunkStart, defaultWarmupSamples: defaultWarmupSamples,
+            chunkSamples: chunkSamples, totalSamples: totalSamples)
         let remaining = min(speechEndSamples, totalSamples) - chunkStart
         guard isLastChunk, remaining > 0, chunkStart > 0 else { return defaultWarmupSamples }
         // Frame-aligned so the suppression boundary maps to an exact frame.
@@ -127,6 +130,23 @@ struct ChunkProcessor {
         guard fill > 0 else { return defaultWarmupSamples }
         let available = chunkStart / frameSamples * frameSamples
         return max(defaultWarmupSamples, min(available, fill))
+    }
+
+    /// Whether the window at `chunkStart` is the last one: its visible span
+    /// under the default warmup reaches EOF. This is the window
+    /// `lastChunkWarmupSamples` end-aligns, and it stays the last one after
+    /// the backfill. When the recording ends in a sub-floor tail, the
+    /// backfilled span stops at the speech end, short of EOF; the window
+    /// still has to decode as the last one, with the pending-token flush
+    /// that emits the final sentence's mark (issue #1270).
+    static func isFinalWindow(
+        chunkStart: Int,
+        defaultWarmupSamples: Int,
+        chunkSamples: Int,
+        totalSamples: Int
+    ) -> Bool {
+        let defaultVisible = max(ASRConstants.samplesPerEncoderFrame, chunkSamples - defaultWarmupSamples)
+        return chunkStart + defaultVisible >= totalSamples
     }
 
     /// One window of the dispatch plan: everything `process()` needs to
@@ -204,16 +224,22 @@ struct ChunkProcessor {
                 chunkSamples - warmupSamples
             )
             let candidateEnd = chunkStart + visibleChunkSamples
-            let isLastChunk = candidateEnd >= totalSamples
-            let chunkEnd = isLastChunk ? totalSamples : candidateEnd
+            let reachesEOF = candidateEnd >= totalSamples
+            let chunkEnd = reachesEOF ? totalSamples : candidateEnd
+            // Also the last window when the backfill stops its span at the
+            // speech end, short of a sub-floor tail (issue #1270).
+            let isLastChunk = isFinalWindow(
+                chunkStart: chunkStart, defaultWarmupSamples: defaultWarmupSamples,
+                chunkSamples: chunkSamples, totalSamples: totalSamples)
 
             if chunkEnd <= chunkStart {
                 break
             }
             // The final window's audio stops at the last speech-bearing
             // frame — a window ending inside a dead-silence run decodes
-            // degenerately. A pure-silence tail has nothing to decode.
-            var audioEnd = isLastChunk && endAligned ? min(chunkEnd, speechEnd) : chunkEnd
+            // degenerately. A backfilled span already ends there, on the
+            // frame grid. A pure-silence tail has nothing to decode.
+            var audioEnd = reachesEOF && endAligned ? min(chunkEnd, speechEnd) : chunkEnd
             if pauseCutWindows, !isLastChunk, chunkIndex + 1 < chunkStarts.count,
                 chunkStarts[chunkIndex + 1].pauseCut
             {
@@ -773,14 +799,15 @@ struct ChunkProcessor {
     #endif
 
     /// Initialize with a streaming audio sample source for memory-efficient processing.
-    init(sampleSource: AudioSampleSource) {
+    init(sampleSource: AudioSampleSource, reuse: BatchWindowReuseCache? = nil) {
         self.sampleSource = sampleSource
         self.totalSamples = sampleSource.sampleCount
+        self.reuse = reuse
     }
 
     /// Convenience initializer for in-memory audio samples.
-    init(audioSamples: [Float]) {
-        self.init(sampleSource: ArrayAudioSampleSource(samples: audioSamples))
+    init(audioSamples: [Float], reuse: BatchWindowReuseCache? = nil) {
+        self.init(sampleSource: ArrayAudioSampleSource(samples: audioSamples), reuse: reuse)
     }
 
     func process(
@@ -798,6 +825,7 @@ struct ChunkProcessor {
         let melChunkContext = await manager.melChunkContext
         let modelVersion = await manager.modelVersion
         let dualDecodeArbitration = await manager.dualDecodeArbitration
+        let reuse = self.reuse
 
         // Dual-decode opt-in (only effective for v3 + no-mel; other paths
         // are not changed by the flag).
@@ -893,9 +921,6 @@ struct ChunkProcessor {
                 let worker = workers[workerIndex]
 
                 group.addTask {
-                    var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
-                    decoderState.reset()
-
                     let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
                         try await Self
                         .transcribeChunk(
@@ -910,11 +935,12 @@ struct ChunkProcessor {
                                     Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
                                 } ?? false),
                             using: worker,
-                            decoderState: &decoderState,
+                            decoderLayers: decoderLayers,
                             maxModelSamples: maxModelSamples,
                             language: language,
                             emitTokensAfterFrame: window.emitTokensAfterFrame,
-                            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0
+                            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
+                            reuse: reuse
                         )
 
                     guard
@@ -1006,7 +1032,7 @@ struct ChunkProcessor {
         // Post-merge repair pass re-decodes seam gaps the merger dropped
         // (issue #758) — see "Post-Merge Repair Passes" in
         // Documentation/ASR/LongTranscription.md.
-        if orderedChunkOutputs.count > 1, mergedTokens.count > 1, await manager.seamGapRepair {
+        if orderedChunkOutputs.count > 1, !mergedTokens.isEmpty, await manager.seamGapRepair {
             let vocabulary = await manager.vocabulary
             let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
             let minGapSeconds = await manager.seamGapRepairMinGapSeconds
@@ -1049,10 +1075,12 @@ struct ChunkProcessor {
         if count == 1 {
             return workers
         }
+        let vocabularyTerms = await manager.customVocabularyTerms
         for _ in 1..<count {
             guard let clone = await manager.makeWorkerClone() else {
                 return nil
             }
+            if !vocabularyTerms.isEmpty { await clone.adoptCustomVocabulary(vocabularyTerms) }
             workers.append(clone)
         }
         logger.debug("ChunkProcessor using worker pool of size \(workers.count)")
@@ -1074,14 +1102,34 @@ struct ChunkProcessor {
         isLastChunk: Bool,
         flushPendingTokens: Bool? = nil,
         using manager: AsrManager,
-        decoderState: inout TdtDecoderState,
+        decoderLayers: Int,
         maxModelSamples: Int,
         language: Language? = nil,
         emitTokensAfterFrame: Int? = nil,
-        initialTimeIndexOverride: Int? = nil
+        initialTimeIndexOverride: Int? = nil,
+        reuse: BatchWindowReuseCache? = nil
     ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], durations: [Int]) {
         guard !samples.isEmpty else { return ([], [], [], []) }
+        try Task.checkCancellation()
+        // Keyed by the loaded encoder too: a context passed after a model reload never matches.
+        // Decode-time vocabulary biasing changes the tokens but not the key, so it bypasses reuse.
+        let biased = reuse == nil ? false : !(await manager.customVocabularyTerms.isEmpty)
+        let encoder = reuse == nil || biased ? nil : await manager.loadedEncoderIdentity
+        let cache = encoder == nil ? nil : reuse
+        let key = encoder.map { encoder in
+            BatchWindowReuseCache.Key(
+                model: encoder, samples: samples, contextSamples: contextSamples,
+                chunkStart: chunkStart, isLastChunk: isLastChunk, flushPendingTokens: flushPendingTokens,
+                maxModelSamples: maxModelSamples, language: language,
+                emitTokensAfterFrame: emitTokensAfterFrame, initialTimeIndex: initialTimeIndexOverride)
+        }
+        if let cache, let key, let value = await cache.value(for: key) {
+            try Task.checkCancellation()
+            return (value.tokens, value.timestamps, value.confidences, value.durations)
+        }
 
+        // Each window starts with fresh decoder state. Cache hits need no Core ML arrays.
+        var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
         let paddedChunk = manager.padAudioIfNeeded(samples, targetLength: maxModelSamples)
 
         // Calculate frame count for the ACTUAL audio (excluding prepended context)
@@ -1108,11 +1156,21 @@ struct ChunkProcessor {
             initialTimeIndexOverride: initialTimeIndexOverride
         )
 
+        try Task.checkCancellation()
+        // An empty decode is still a successful result for this exact window.
+        let value: BatchWindowReuseCache.Value
         if hypothesis.isEmpty || encoderSequenceLength == 0 {
-            return ([], [], [], [])
+            value = .init(tokens: [], timestamps: [], confidences: [], durations: [])
+        } else {
+            value = .init(
+                tokens: hypothesis.ySequence, timestamps: hypothesis.timestamps,
+                confidences: hypothesis.tokenConfidences, durations: hypothesis.tokenDurations)
+        }
+        if let cache, let key {
+            await cache.store(value, for: key)
         }
 
-        return (hypothesis.ySequence, hypothesis.timestamps, hypothesis.tokenConfidences, hypothesis.tokenDurations)
+        return (value.tokens, value.timestamps, value.confidences, value.durations)
     }
 
     /// Token IDs that may safely start a seam splice: word-initial (`▁`) or
@@ -1636,6 +1694,13 @@ struct ChunkProcessor {
     /// while ±0.8 s recovers it.
     static let seamGapShortWindowPadSeconds = 0.8
 
+    /// Pads of the short windows tried on a long gap when every other
+    /// placement came back without its speech. Whether a window decodes a
+    /// span or blanks it turns on the exact cut (issue #909), so a window
+    /// that starts a few frames away often recovers what the others dropped
+    /// (issue #1250).
+    static let seamGapRetryPadSeconds = [0.24, 1.04]
+
     /// Gaps at least this long also get the full-length placements, the
     /// seam-drop class the pass was built for (multi-second spans at
     /// low-SNR seams) and the pass's original minimum gap.
@@ -1798,7 +1863,13 @@ struct ChunkProcessor {
     /// (including frame zero at the file boundary), completed when the gap
     /// end cuts through one, with re-hearings of the bordering words removed
     /// — rules and tolerances in "Post-Merge Repair Pass"
-    /// (LongTranscription.md).
+    /// (LongTranscription.md). A nil `leadWord` is the span before the first
+    /// word and a nil `tailWord` the span after the last one, where no word
+    /// bounds the gap on that side. `gapEndsAtPunctuation` says the token
+    /// after the gap is a closing mark, which then closes the spliced run.
+    /// `windowCutsSpeech` says the window stopped before the speech it
+    /// covers (a capped probe of a long span after the last word), so its
+    /// last word may be cut in half; it is left to the next round's probe.
     static func spliceCandidate(
         windowTokens: [Int],
         windowTimestamps: [Int],
@@ -1807,7 +1878,9 @@ struct ChunkProcessor {
         gapStartFrame: Int,
         gapEndFrame: Int,
         leadWord: (text: String, timestamp: Int)?,
-        tailWord: (text: String, timestamp: Int),
+        tailWord: (text: String, timestamp: Int)?,
+        gapEndsAtPunctuation: Bool = false,
+        windowCutsSpeech: Bool = false,
         spliceSafeTokenIds: Set<Int>?,
         vocabulary: [Int: String]
     ) -> [TokenWindow] {
@@ -1835,7 +1908,8 @@ struct ChunkProcessor {
         for tokenIndex in 0..<windowTokens.count {
             let timestamp = windowTimestamps[tokenIndex]
             let afterStart = leadWord == nil ? timestamp >= gapStartFrame : timestamp > gapStartFrame
-            guard afterStart, timestamp < gapEndFrame - 1 else { continue }
+            let beforeEnd = tailWord == nil || timestamp < gapEndFrame - 1
+            guard afterStart, beforeEnd else { continue }
             candidate.append(
                 (
                     token: windowTokens[tokenIndex],
@@ -1895,6 +1969,11 @@ struct ChunkProcessor {
         if overran, let last = wordRanges().last {
             candidate.removeSubrange(last)
         }
+        // A window that stops before the speech can end inside a word
+        // ("extra|ordinary"); a later round's probe hears it whole.
+        if windowCutsSpeech, let last = wordRanges().last {
+            candidate.removeSubrange(last)
+        }
 
         // Edge dedupe: the probe re-hears the words either side of the gap,
         // often on a slightly shifted frame and sometimes as a different
@@ -1909,7 +1988,7 @@ struct ChunkProcessor {
         while let leadWord, let first = wordRanges().first, echoesNeighbor(first, leadWord) {
             candidate.removeSubrange(first)
         }
-        while let last = wordRanges().last, echoesNeighbor(last, tailWord) {
+        while let tailWord, let last = wordRanges().last, echoesNeighbor(last, tailWord) {
             candidate.removeSubrange(last)
         }
 
@@ -1918,6 +1997,11 @@ struct ChunkProcessor {
             isPunctuation(candidate[candidate.count - 1].token),
             isPunctuation(candidate[candidate.count - 2].token)
         {
+            candidate.removeLast()
+        }
+        // The closing mark after the gap closes the run; a second one would
+        // double it. Symbols ("5%", "$") and opening marks stay.
+        if gapEndsAtPunctuation, let last = candidate.last, isClosingMarkPiece(last.token, vocabulary: vocabulary) {
             candidate.removeLast()
         }
         trimHead()
@@ -1950,6 +2034,47 @@ struct ChunkProcessor {
         return max(minGapFrames, Int(seamGapFullWindowMinGapSeconds / frameDuration))
     }
 
+    /// Whether dropped words could sit right before `stream[index]`, the
+    /// token that ends a gap. A gap inside a word (slow "mille … novecento"
+    /// between the pieces of "1929", or "E" … "'" written for "È") has
+    /// nothing to splice. A punctuation mark normally follows its word within
+    /// a few frames, so one that trails by a long gap closes a phrase that
+    /// was dropped ("night." … "," in issue #1250), unless a continuation
+    /// piece after it shows that it sits inside a word ("3" "." "5").
+    /// Without a word guard every piece counts as a word.
+    static func canSpliceBefore(
+        _ index: Int,
+        in stream: [TokenWindow],
+        isLongGap: Bool,
+        spliceSafeTokenIds: Set<Int>?,
+        vocabulary: [Int: String]
+    ) -> Bool {
+        guard let safeIds = spliceSafeTokenIds else { return true }
+        guard isPunctuationOnlyPiece(stream[index].token, vocabulary: vocabulary) else {
+            return safeIds.contains(stream[index].token)
+        }
+        guard isLongGap, !isApostrophePiece(stream[index].token, vocabulary: vocabulary) else { return false }
+        let following = stream[index...].first { !isPunctuationOnlyPiece($0.token, vocabulary: vocabulary) }
+        guard let following else { return true }
+        return safeIds.contains(following.token)
+    }
+
+    /// A piece that ends a phrase or sentence (".", ",", "?", "。"), as
+    /// opposed to symbols ("%", "$") and opening marks ("¿", "¡").
+    static func isClosingMarkPiece(_ id: Int, vocabulary: [Int: String]) -> Bool {
+        guard let piece = vocabulary[id]?.trimmingCharacters(in: .whitespaces), !piece.isEmpty else { return false }
+        return piece.unicodeScalars.allSatisfy { closingMarkScalars.contains($0) }
+    }
+
+    private static let closingMarkScalars = CharacterSet(
+        charactersIn: ".,?!:;\u{2026}\u{3002}\u{3001}\u{FF0C}\u{FF1F}\u{FF01}\u{FF1B}\u{FF1A}")
+
+    /// A lone apostrophe piece, straight or curly.
+    static func isApostrophePiece(_ id: Int, vocabulary: [Int: String]) -> Bool {
+        guard let piece = vocabulary[id] else { return false }
+        return piece == "'" || piece == "\u{2019}"
+    }
+
     /// The window placements a gap probe tries, in order, as (start sample,
     /// length) before clamping to the audio. A multi-second gap (the
     /// seam-drop class this pass was built for) gets the full-length
@@ -1957,22 +2082,53 @@ struct ChunkProcessor {
     /// can re-blank), then gap-centred — see "Placement matters" in
     /// LongTranscription.md. The short window (the gap plus `padSamples`
     /// either side, padded to the model window by the encoder) is their
-    /// fallback, and the only placement for a shorter gap. Tried first on a
-    /// long gap, it can recover just the gap's tail; the residual front keeps
-    /// the probed start, so no later pass re-probes it.
+    /// fallback, and the only placement for a shorter gap. A long gap that
+    /// none of them recovers is tried again with `retryPadSamples` either
+    /// side.
     static func seamGapProbePlacements(
         gapStartSample: Int,
         gapEndSample: Int,
         isLongGap: Bool,
         windowSamples: Int,
-        padSamples: Int
+        padSamples: Int,
+        retryPadSamples: [Int] = []
     ) -> [(start: Int, length: Int)] {
-        var placements: [(start: Int, length: Int)] = []
-        if isLongGap {
-            placements.append((gapStartSample, windowSamples))
-            placements.append(((gapStartSample + gapEndSample) / 2 - windowSamples / 2, windowSamples))
+        func shortWindow(pad: Int) -> (start: Int, length: Int) {
+            (gapStartSample - pad, gapEndSample - gapStartSample + 2 * pad)
         }
-        placements.append((gapStartSample - padSamples, gapEndSample - gapStartSample + 2 * padSamples))
+        guard isLongGap else { return [shortWindow(pad: padSamples)] }
+        return [
+            (gapStartSample, windowSamples),
+            ((gapStartSample + gapEndSample) / 2 - windowSamples / 2, windowSamples),
+            shortWindow(pad: padSamples),
+        ] + retryPadSamples.map(shortWindow)
+    }
+
+    /// The windows tried on the span after the last word, in order, as
+    /// (start sample, length). Each ends with the speech rather than the
+    /// file, like the chunker's final window, unless the window length caps
+    /// it first, and starts a little before the span: a full-length window
+    /// would replay the history that dropped it.
+    /// A span longer than the window also gets one over its last half window,
+    /// since the others can end in a long pause before the final phrase.
+    static func trailingGapProbePlacements(
+        gapStartSample: Int,
+        speechEndSample: Int,
+        isLongGap: Bool,
+        windowSamples: Int,
+        padSamples: Int,
+        retryPadSamples: [Int]
+    ) -> [(start: Int, length: Int)] {
+        let pads = isLongGap ? [padSamples] + retryPadSamples : [padSamples]
+        var placements = pads.map { pad in
+            let start = max(0, gapStartSample - pad)
+            return (start: start, length: min(speechEndSample - start, windowSamples))
+        }
+        if speechEndSample - gapStartSample > windowSamples {
+            let frameSamples = ASRConstants.samplesPerEncoderFrame
+            let start = (speechEndSample - windowSamples / 2) / frameSamples * frameSamples
+            placements.append((start: start, length: speechEndSample - start))
+        }
         return placements
     }
 
@@ -1982,13 +2138,14 @@ struct ChunkProcessor {
         let gapStartFrame: Int
         let gapEndFrame: Int
         let leadWord: (text: String, timestamp: Int)?
-        let tailWord: (text: String, timestamp: Int)
+        let tailWord: (text: String, timestamp: Int)?
+        let gapEndsAtPunctuation: Bool
         let placements: [(start: Int, audio: [Float], isLastChunk: Bool)]
     }
 
-    /// Re-decode gaps between words, or before the first one, that plausibly
-    /// contain dropped speech with a fresh seam-free window and splice in
-    /// only in-gap words (issue
+    /// Re-decode gaps between words, before the first one, or after the last
+    /// one, that plausibly contain dropped speech with a fresh seam-free
+    /// window and splice in only in-gap words (issue
     /// #758). Genuine silence splices nothing. See "Post-Merge Repair Pass"
     /// in Documentation/ASR/LongTranscription.md. The probes of a pass are
     /// independent (they read the pre-pass tokens), so they run across the
@@ -2025,37 +2182,44 @@ struct ChunkProcessor {
             Int(Self.seamGapShortWindowPadSeconds * Double(ASRConstants.sampleRate))
             / frameSamples * frameSamples
 
+        let retryPadSamples = Self.seamGapRetryPadSeconds.map {
+            Int($0 * Double(ASRConstants.sampleRate)) / frameSamples * frameSamples
+        }
+
         var working = tokens
         var probes = 0
-        var probedGapStarts = Set<Int>()
-        // The opening-window blank is reproduced on v3-family decoding.
-        // Other models retain their existing interior-only repair path.
-        let modelVersion = await workers[0].modelVersion
-        let firstGapIndex = modelVersion?.isV3Family == true ? -1 : 0
-        // Iterate so a partial recovery's residual gap (start has moved)
+        var probedGaps = Set<Range<Int>>()
+        // The blanks at the edges of the file are reproduced on v3-family
+        // decoding. Other models retain their existing interior-only repair
+        // path.
+        let repairsFileEdges = await workers[0].modelVersion?.isV3Family == true
+        let firstGapIndex = repairsFileEdges ? -1 : 0
+        let speechEndSample = repairsFileEdges ? try speechEndSamples() : 0
+        // Iterate so a partial recovery's residual gap (one end has moved)
         // gets its own probe; yielded-nothing gaps are memoized and skipped.
         for _ in 0..<3 {
             var passProbes: [SeamGapProbe] = []
+            let lastGapIndex = repairsFileEdges ? working.count - 1 : working.count - 2
 
-            for index in firstGapIndex..<(working.count - 1) {
+            for index in stride(from: firstGapIndex, through: lastGapIndex, by: 1) {
                 guard probes < maxSeamGapRepairs else { break }
 
                 let current = index >= 0 ? working[index] : nil
-                let next = working[index + 1]
-                // A gap inside a word (slow "mille … novecento" between the
-                // pieces of "1929", or "E" … "'" written for "È") has nothing
-                // to splice: only gaps before a word start are probed.
-                if let safeIds = spliceSafeTokenIds,
-                    !safeIds.contains(next.token) || Self.isPunctuationOnlyPiece(next.token, vocabulary: vocabulary)
-                {
-                    continue
-                }
+                let next = index + 1 < working.count ? working[index + 1] : nil
                 // Conservative end of the current token: its decoded duration
                 // when present, else one frame (mirrors mergeChunks).
                 let gapStartFrame = current.map { $0.timestamp + max(1, $0.duration) } ?? 0
-                let gapEndFrame = next.timestamp
+                let gapEndFrame = next?.timestamp ?? speechEndSample / frameSamples
                 guard gapEndFrame - gapStartFrame >= minGapFrames else { continue }
-                guard !probedGapStarts.contains(gapStartFrame) else { continue }
+                guard !probedGaps.contains(gapStartFrame..<gapEndFrame) else { continue }
+                let isLongGap = gapEndFrame - gapStartFrame >= fullWindowMinGapFrames
+                if next != nil,
+                    !Self.canSpliceBefore(
+                        index + 1, in: working, isLongGap: isLongGap,
+                        spliceSafeTokenIds: spliceSafeTokenIds, vocabulary: vocabulary)
+                {
+                    continue
+                }
 
                 let gapStartSample = gapStartFrame * frameSamples
                 let gapEndSample = min(gapEndFrame * frameSamples, totalSamples)
@@ -2064,24 +2228,36 @@ struct ChunkProcessor {
                 let speechSeconds = try speechLikeSeconds(
                     from: gapStartSample, to: gapEndSample, threshold: speechRmsThreshold)
                 guard speechSeconds >= seamGapMinSpeechSeconds else { continue }
-                probedGapStarts.insert(gapStartFrame)
+                probedGaps.insert(gapStartFrame..<gapEndFrame)
                 probes += 1
 
-                let candidates = Self.seamGapProbePlacements(
-                    gapStartSample: gapStartSample,
-                    gapEndSample: gapEndSample,
-                    isLongGap: gapEndFrame - gapStartFrame >= fullWindowMinGapFrames,
-                    windowSamples: windowSamples,
-                    padSamples: padSamples
-                )
+                let candidates =
+                    next == nil
+                    ? Self.trailingGapProbePlacements(
+                        gapStartSample: gapStartSample,
+                        speechEndSample: speechEndSample,
+                        isLongGap: isLongGap,
+                        windowSamples: windowSamples,
+                        padSamples: padSamples,
+                        retryPadSamples: retryPadSamples)
+                    : Self.seamGapProbePlacements(
+                        gapStartSample: gapStartSample,
+                        gapEndSample: gapEndSample,
+                        isLongGap: isLongGap,
+                        windowSamples: windowSamples,
+                        padSamples: padSamples,
+                        retryPadSamples: retryPadSamples)
                 var placements: [(start: Int, audio: [Float], isLastChunk: Bool)] = []
+                // A window reaching the end of the speech is the last one: it
+                // flushes, and (after the last word) splices its final word.
+                let audioEndSample = next == nil ? speechEndSample : totalSamples
                 if index < 0 {
                     // A full window from sample zero repeats the cut that blanked.
                     // End at the first surviving token instead; residual interior
                     // gaps in a partial recovery use the existing later passes.
                     let windowEnd = min(gapEndSample, windowSamples)
                     let windowAudio = try readSamples(offset: 0, count: windowEnd)
-                    placements.append((0, windowAudio, windowEnd >= totalSamples))
+                    placements.append((0, windowAudio, windowEnd >= audioEndSample))
                 }
                 for candidate in index < 0 ? [] : candidates {
                     let length = min(candidate.length, windowSamples)
@@ -2090,7 +2266,7 @@ struct ChunkProcessor {
                     let windowEnd = min(windowStart + length, totalSamples)
                     guard windowEnd > windowStart else { continue }
                     let windowAudio = try readSamples(offset: windowStart, count: windowEnd - windowStart)
-                    placements.append((windowStart, windowAudio, windowEnd >= totalSamples))
+                    placements.append((windowStart, windowAudio, windowEnd >= audioEndSample))
                 }
 
                 passProbes.append(
@@ -2102,9 +2278,15 @@ struct ChunkProcessor {
                                 in: working, from: index, step: -1,
                                 spliceSafeTokenIds: spliceSafeTokenIds, vocabulary: vocabulary)
                             : nil,
-                        tailWord: Self.neighborWord(
-                            in: working, from: index + 1, step: 1,
-                            spliceSafeTokenIds: spliceSafeTokenIds, vocabulary: vocabulary),
+                        tailWord: next == nil
+                            ? nil
+                            : Self.neighborWord(
+                                in: working, from: index + 1, step: 1,
+                                spliceSafeTokenIds: spliceSafeTokenIds, vocabulary: vocabulary),
+                        // Without word boundaries such a gap was always probed
+                        // and its marks kept.
+                        gapEndsAtPunctuation: spliceSafeTokenIds != nil
+                            && next.map { Self.isClosingMarkPiece($0.token, vocabulary: vocabulary) } == true,
                         placements: placements
                     ))
             }
@@ -2112,6 +2294,7 @@ struct ChunkProcessor {
             guard !passProbes.isEmpty else { break }
 
             var recoveredByProbe = [[TokenWindow]](repeating: [], count: passProbes.count)
+            let reuse = self.reuse
             try await withThrowingTaskGroup(of: (Int, Int, [TokenWindow]).self) { group in
                 var availableWorkers = Array(workers.indices)
                 for (probeIndex, probe) in passProbes.enumerated() {
@@ -2129,7 +2312,8 @@ struct ChunkProcessor {
                             maxModelSamples: maxModelSamples,
                             spliceSafeTokenIds: spliceSafeTokenIds,
                             vocabulary: vocabulary,
-                            language: language
+                            language: language,
+                            reuse: reuse
                         )
                         return (probeIndex, workerIndex, recovered)
                     }
@@ -2166,11 +2350,10 @@ struct ChunkProcessor {
         maxModelSamples: Int,
         spliceSafeTokenIds: Set<Int>?,
         vocabulary: [Int: String],
-        language: Language?
+        language: Language?,
+        reuse: BatchWindowReuseCache?
     ) async throws -> [TokenWindow] {
         for placement in probe.placements {
-            var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
-            decoderState.reset()
             let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
                 try await transcribeChunk(
                     samples: placement.audio,
@@ -2178,9 +2361,10 @@ struct ChunkProcessor {
                     chunkStart: placement.start,
                     isLastChunk: placement.isLastChunk,
                     using: manager,
-                    decoderState: &decoderState,
+                    decoderLayers: decoderLayers,
                     maxModelSamples: maxModelSamples,
-                    language: language
+                    language: language,
+                    reuse: reuse
                 )
 
             guard windowTokens.count == windowTimestamps.count,
@@ -2199,6 +2383,8 @@ struct ChunkProcessor {
                 gapEndFrame: probe.gapEndFrame,
                 leadWord: probe.leadWord,
                 tailWord: probe.tailWord,
+                gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
+                windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
                 spliceSafeTokenIds: spliceSafeTokenIds,
                 vocabulary: vocabulary
             )

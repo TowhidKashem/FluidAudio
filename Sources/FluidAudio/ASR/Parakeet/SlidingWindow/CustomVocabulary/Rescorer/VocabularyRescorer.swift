@@ -19,6 +19,8 @@ public struct VocabularyRescorer: Sendable {
     let debugMode: Bool
     let normalizedTermForms: [TermFormKey: [NormalizedForm]]
     let vocabularyNormalizedSet: Set<String>
+    /// Each term's `neverReplace` entries, by lowercased term text (`prepareNeverReplaceForms`).
+    let neverReplaceForms: [String: [String]]
 
     struct TermFormKey: Hashable, Sendable {
         let text: String
@@ -207,6 +209,7 @@ public struct VocabularyRescorer: Sendable {
         let formsByText = Self.prepareNormalizedForms(for: vocabulary)
         self.normalizedTermForms = formsByText
         self.vocabularyNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
+        self.neverReplaceForms = Self.prepareNeverReplaceForms(for: vocabulary)
         self.spotter = spotter
         self.vocabulary = vocabulary
         self.config = config
@@ -231,6 +234,14 @@ public struct VocabularyRescorer: Sendable {
         public let replacementScore: Float?
         public let shouldReplace: Bool
         public let reason: String
+        /// Half-open index range of the replaced words in the rescorer's input word sequence: the words
+        /// `buildWordTimings(from:)` groups from the token timings passed to rescoring. Indices count the
+        /// words before any replacement, so they stay valid when other replacements in the same pass change
+        /// the word count. `nil` when the span is not contiguous, and in payloads encoded without it.
+        public var wordRange: Range<Int>? = nil
+        /// Half-open index range of the replaced words' tokens in the token timings passed to rescoring.
+        /// `nil` when those tokens are not contiguous, and in payloads encoded without it.
+        public var tokenRange: Range<Int>? = nil
     }
 
     /// Output from rescoring operation
